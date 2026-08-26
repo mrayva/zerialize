@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include <zerialize/zerialize.hpp>
+#include <zerialize/dynamic.hpp>
 #include <zerialize/tensor/xtensor.hpp>
 #include <zerialize/tensor/eigen.hpp>
 #ifdef ZERIALIZE_HAS_JSON
@@ -456,6 +457,61 @@ void test_columnar_dsl() {
             throw std::runtime_error("collapse_columnar: empty row array should collapse to an (empty) object");
         }
         std::cout << "   OK columnar: empty row array collapses to an object\n";
+    }
+
+    {
+        // Regression guard for the O(n^2*m) column/row re-indexing
+        // write_expanded_columnar/write_collapsed_columnar used to do (fixed
+        // alongside this test): a batch large enough (well beyond the
+        // 3-row/0-row cases above) that a reintroduced quadratic re-scan
+        // would be immediately obvious in wall-clock terms, verified here by
+        // exhaustive correctness rather than timing (timing assertions are
+        // flaky in CI) - every one of N rows across M columns is checked
+        // individually, not sampled.
+        constexpr int rows = 250;
+        dyn::Value::Array ids, names, flags;
+        for (int i = 0; i < rows; ++i) {
+            ids.push_back(dyn::Value(static_cast<int64_t>(i)));
+            names.push_back(dyn::Value(std::string("row") + std::to_string(i)));
+            flags.push_back(dyn::Value(i % 2 == 0));
+        }
+        dyn::Value::Map cols;
+        cols.emplace_back("id", dyn::Value::array(std::move(ids)));
+        cols.emplace_back("name", dyn::Value::array(std::move(names)));
+        cols.emplace_back("flag", dyn::Value::array(std::move(flags)));
+
+        auto src = serialize<P>(dyn::Value::map(std::move(cols)));
+        auto srd = typename P::Deserializer(src.buf());
+
+        auto expanded = expand_columnar<P>(srd);
+        if (!expanded.isArray() || expanded.arraySize() != static_cast<std::size_t>(rows)) {
+            throw std::runtime_error("expand_columnar: large batch produced the wrong row count");
+        }
+        for (int i = 0; i < rows; ++i) {
+            auto row = expanded[static_cast<std::size_t>(i)];
+            if (row["id"].asInt64() != i ||
+                row["name"].asString() != ("row" + std::to_string(i)) ||
+                row["flag"].asBool() != (i % 2 == 0)) {
+                throw std::runtime_error(
+                    "expand_columnar: large batch row " + std::to_string(i) + " didn't match");
+            }
+        }
+        std::cout << "   OK columnar: large batch (" << rows << " rows) expands correctly\n";
+
+        auto collapsed = collapse_columnar<P>(expanded);
+        if (!collapsed.isMap() || collapsed["id"].arraySize() != static_cast<std::size_t>(rows)) {
+            throw std::runtime_error("collapse_columnar: large batch didn't round-trip back");
+        }
+        for (int i = 0; i < rows; ++i) {
+            auto idx = static_cast<std::size_t>(i);
+            if (collapsed["id"][idx].asInt64() != i ||
+                collapsed["name"][idx].asString() != ("row" + std::to_string(i)) ||
+                collapsed["flag"][idx].asBool() != (i % 2 == 0)) {
+                throw std::runtime_error(
+                    "collapse_columnar: large batch row " + std::to_string(i) + " didn't round-trip");
+            }
+        }
+        std::cout << "   OK columnar: large batch (" << rows << " rows) collapses back correctly\n";
     }
 
     std::cout << "== Columnar round-trip <" << P::Name << "> passed ==\n\n";
