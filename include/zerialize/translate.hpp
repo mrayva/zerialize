@@ -1,6 +1,7 @@
 #pragma once
 
 #include <zerialize/concepts.hpp>
+#include <zerialize/raw_copy.hpp>
 
 namespace zerialize {
 
@@ -31,6 +32,18 @@ namespace zerialize {
 // ==== Generic bridge: Reader -> Writer ===============================
 template<class V, class W>
 inline void write_value(const V& v, W& w) {
+    // v and w are the same wire format (see raw_copy.hpp) - v's bytes are
+    // already a complete, valid encoding in w's own format, so copy them
+    // straight through instead of decoding v and immediately re-encoding
+    // the same value back through w. Applies at every recursion depth: a
+    // whole document, a nested map/array, or a single scalar are all just
+    // "some bytes" to copy once this is true, so this also short-circuits
+    // every isNull()/isBool()/.../isArray() check and any recursion below.
+    if constexpr (raw_copy_compatible<V, W>) {
+        w.raw(v.raw_view());
+        return;
+    }
+
     if (v.isNull())      { w.null(); return; }
     if (v.isBool())      { w.boolean(v.asBool()); return; }
     if (v.isInt())       { w.int64(v.asInt64()); return; }

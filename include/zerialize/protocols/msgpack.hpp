@@ -16,6 +16,7 @@
 #include <msgpack.h> // for the writer
 #include <zerialize/zbuffer.hpp>
 #include <zerialize/errors.hpp>
+#include <zerialize/raw_copy.hpp>
 
 
 namespace zerialize {
@@ -704,6 +705,21 @@ public:
         msgpack_pack_bin_body(&pk_, p, b.size());
     }
 
+    // Appends bytes that are ALREADY a complete, valid MsgPack-encoded
+    // value (typically another MsgPackDeserializer's raw_view()) straight
+    // to the output buffer, bypassing msgpack_pack_*'s own decode-then-
+    // re-encode path entirely - see write_value()'s raw_copy_compatible
+    // fast path in translate.hpp, and this file's own
+    // raw_copy_compatible<MsgPackDeserializer, MsgPackSerializer>
+    // specialization below. pk_.callback/pk_.data are exactly the
+    // primitive msgpack-c's own msgpack_pack_write() macro uses internally
+    // for every pack_* call (see msgpack/pack.h) - this is that same
+    // primitive, just handed pre-encoded bytes instead of packing a fresh
+    // value into it.
+    void raw(std::span<const uint8_t> bytes) {
+        pk_.callback(pk_.data, reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    }
+
     // arrays/maps (MsgPack needs sizes up-front)
     void begin_array(std::size_t n) { msgpack_pack_array(&pk_, n); }
     void end_array()                { /* no-op */ }
@@ -716,9 +732,16 @@ public:
 
 struct MsgPack {
     static inline constexpr const char* Name = "MsgPack";
-    using Deserializer   = MsgPackDeserializer; 
+    using Deserializer   = MsgPackDeserializer;
     using RootSerializer = MsgPackRootSerializer;
     using Serializer     = MsgPackSerializer;
 };
+
+// Opt into write_value()'s raw-copy fast path (see raw_copy.hpp) for
+// MsgPack -> MsgPack specifically: a MsgPackDeserializer's raw_view() is
+// always valid, complete MsgPack bytes for a MsgPackSerializer to accept
+// as-is via raw().
+template<>
+inline constexpr bool raw_copy_compatible<MsgPackDeserializer, MsgPackSerializer> = true;
 
 } // namespace zerialize

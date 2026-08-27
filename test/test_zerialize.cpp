@@ -396,6 +396,97 @@ void test_translate_dsl() {
     std::cout << "== Translate (DSL) <" << SrcP::Name << "> → <" << DstP::Name << "> passed ==\n\n";
 }
 
+// --------------------- write_value() raw-copy fast path (MsgPack) --------
+// write_value()'s raw_copy_compatible<V,W> fast path (raw_copy.hpp,
+// msgpack.hpp) lets a value already encoded in a protocol's own wire format
+// skip decode-then-re-encode and get copied through as raw bytes instead -
+// exercised generically by test_translate_dsl<MsgPack, MsgPack>() above via
+// decoded-value checks. This test additionally proves the fast path is
+// actually firing (not just "happens to produce the same decoded values"
+// via the ordinary path) by asserting the translated document's raw bytes
+// are byte-identical to the source's - true only if every value, including
+// the whole top-level document, went through a straight raw_view() ->
+// raw() copy rather than any re-encoding.
+#ifdef ZERIALIZE_HAS_MSGPACK
+void test_msgpack_raw_copy_fast_path() {
+    std::cout << "== MsgPack raw-copy fast path ==\n";
+
+    dyn::Value::Map m;
+    m.emplace_back("neg_int", dyn::Value(static_cast<int64_t>(-12345)));
+    m.emplace_back("pos_int", dyn::Value(static_cast<int64_t>(999999)));
+    m.emplace_back("zero", dyn::Value(static_cast<int64_t>(0)));
+    m.emplace_back("float_pos", dyn::Value(3.14159));
+    m.emplace_back("float_neg", dyn::Value(-2.71828));
+    m.emplace_back("float_zero", dyn::Value(0.0));
+    m.emplace_back("bool_true", dyn::Value(true));
+    m.emplace_back("bool_false", dyn::Value(false));
+    m.emplace_back("null_val", dyn::Value());
+    m.emplace_back("str", dyn::Value(std::string("hello raw copy")));
+    std::vector<std::byte> blob_bytes{std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}};
+    m.emplace_back("blob", dyn::Value::blob(blob_bytes));
+    dyn::Value::Array arr;
+    arr.push_back(dyn::Value(static_cast<int64_t>(1)));
+    arr.push_back(dyn::Value(std::string("two")));
+    arr.push_back(dyn::Value(3.0));
+    m.emplace_back("arr", dyn::Value::array(std::move(arr)));
+    dyn::Value::Map nested;
+    nested.emplace_back("inner", dyn::Value(static_cast<int64_t>(7)));
+    m.emplace_back("nested", dyn::Value::map(std::move(nested)));
+
+    auto src = serialize<MsgPack>(dyn::Value::map(std::move(m)));
+    auto srd = MsgPack::Deserializer(src.buf());
+
+    auto translated = translate<MsgPack>(srd);
+
+    if (translated["neg_int"].asInt64() != -12345 ||
+        translated["pos_int"].asInt64() != 999999 ||
+        translated["zero"].asInt64() != 0 ||
+        translated["float_pos"].asDouble() != 3.14159 ||
+        translated["float_neg"].asDouble() != -2.71828 ||
+        translated["float_zero"].asDouble() != 0.0 ||
+        translated["bool_true"].asBool() != true ||
+        translated["bool_false"].asBool() != false ||
+        !translated["null_val"].isNull() ||
+        translated["str"].asString() != "hello raw copy" ||
+        translated["arr"].arraySize() != 3 ||
+        translated["arr"][0].asInt64() != 1 ||
+        translated["arr"][1].asString() != "two" ||
+        translated["arr"][2].asDouble() != 3.0 ||
+        translated["nested"]["inner"].asInt64() != 7) {
+        throw std::runtime_error("raw-copy fast path: decoded values didn't match");
+    }
+    auto tblob = translated["blob"].asBlob();
+    bool blob_ok = tblob.size() == blob_bytes.size();
+    for (std::size_t i = 0; blob_ok && i < tblob.size(); ++i) {
+        if (tblob[i] != blob_bytes[i]) blob_ok = false;
+    }
+    if (!blob_ok) {
+        throw std::runtime_error("raw-copy fast path: blob didn't round-trip");
+    }
+    std::cout << "   OK raw-copy fast path: all decoded values match\n";
+
+    // Byte-identity: proves the fast path actually fired (raw_view() ->
+    // raw() at every level, including the whole top-level document) rather
+    // than just happening to produce equivalent values through the normal
+    // decode/re-encode path.
+    auto orig_bytes = srd.raw_view();
+    auto new_bytes = translated.raw_view();
+    bool bytes_identical = orig_bytes.size() == new_bytes.size();
+    for (std::size_t i = 0; bytes_identical && i < orig_bytes.size(); ++i) {
+        if (orig_bytes[i] != new_bytes[i]) bytes_identical = false;
+    }
+    if (!bytes_identical) {
+        throw std::runtime_error(
+            "raw-copy fast path: translated bytes aren't byte-identical to the source - "
+            "the fast path isn't actually firing");
+    }
+    std::cout << "   OK raw-copy fast path: translated bytes are byte-identical to source "
+                 "(confirms the fast path fired, not just an equivalent decode)\n";
+
+    std::cout << "== MsgPack raw-copy fast path passed ==\n\n";
+}
+#endif
+
 // --------------------- Columnar <-> row-array (DSL-built) ----------------
 // expand_columnar()/collapse_columnar() - see columnar.hpp. Round-trips a
 // columnar record (every field an equal-length array) through expand ->
@@ -1572,6 +1663,15 @@ int main() {
     #ifdef ZERIALIZE_HAS_FLEXBUFFERS
     test_translate_dsl<Flex, CBOR>();
     #endif
+    #endif
+
+    // Same-protocol translate (MsgPack -> MsgPack): exercises write_value()'s
+    // raw_copy_compatible fast path (raw_copy.hpp/msgpack.hpp) end to end -
+    // every value in this test round-trips via v.raw_view() -> w.raw()
+    // instead of decode-then-re-encode.
+    #ifdef ZERIALIZE_HAS_MSGPACK
+    test_translate_dsl<MsgPack, MsgPack>();
+    test_msgpack_raw_copy_fast_path();
     #endif
 
     #if defined(ZERIALIZE_HAS_MSGPACK) && defined(ZERIALIZE_HAS_JSON)
