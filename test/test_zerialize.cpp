@@ -517,6 +517,127 @@ void test_columnar_dsl() {
     std::cout << "== Columnar round-trip <" << P::Name << "> passed ==\n\n";
 }
 
+// --------------------- columnar_rows(): zero-copy row view ----------------
+// columnar_rows() (columnar.hpp) is meant to produce exactly the same
+// per-row field values as expand_columnar<P>() - same validation, same
+// values - just without ever materializing the expanded document. This
+// checks it against expand_columnar<P>()'s own already-trusted output
+// (test_columnar_dsl<P>() above) row by row, plus exercises the
+// forward-only iteration, size(), mapKeys()/contains(), and that a row
+// pulled from it can itself be fed back into translate<P>() (mirroring
+// nats_sidecar's serialize_row(), which does exactly that with a live
+// columnar_rows() row).
+template<class P>
+void test_columnar_rows_view() {
+    std::cout << "== columnar_rows view <" << P::Name << "> ==\n";
+
+    {
+        auto src = serialize<P>( zmap<"id","name">(zvec(1,2,3), zvec("a","b","c")) );
+        auto srd = typename P::Deserializer(src.buf());
+
+        auto rows = columnar_rows(srd);
+        if (rows.size() != 3) {
+            throw std::runtime_error("columnar_rows: expected 3 rows");
+        }
+
+        auto keys = rows.mapKeys();
+        if (keys.size() != 2 || !rows.contains("id") || !rows.contains("name") ||
+            rows.contains("nope")) {
+            throw std::runtime_error("columnar_rows: mapKeys()/contains() mismatch");
+        }
+
+        std::size_t i = 0;
+        for (auto&& row : rows) {
+            if (!row.isMap() || row.isArray() || row.isNull()) {
+                throw std::runtime_error("columnar_rows: row type predicates wrong");
+            }
+            int64_t expected_id = static_cast<int64_t>(i) + 1;
+            std::string expected_name = (i == 0 ? "a" : i == 1 ? "b" : "c");
+            if (row["id"].asInt64() != expected_id || row["name"].asString() != expected_name) {
+                throw std::runtime_error(
+                    "columnar_rows: row " + std::to_string(i) + " contents didn't match");
+            }
+
+            // A row pulled from the live view must itself be a usable
+            // Reader - translate<P>() is exactly what nats_sidecar's
+            // serialize_row() does with one of these rows.
+            auto standalone = translate<P>(row);
+            if (standalone["id"].asInt64() != expected_id ||
+                standalone["name"].asString() != expected_name) {
+                throw std::runtime_error(
+                    "columnar_rows: row " + std::to_string(i) + " didn't translate back correctly");
+            }
+            ++i;
+        }
+        if (i != 3) {
+            throw std::runtime_error("columnar_rows: iterated the wrong number of rows");
+        }
+        std::cout << "   OK columnar_rows: 3-row batch matches expand_columnar()'s values\n";
+    }
+
+    {
+        auto src = serialize<P>( zmap<>() );
+        auto srd = typename P::Deserializer(src.buf());
+        auto rows = columnar_rows(srd);
+        if (rows.size() != 0) {
+            throw std::runtime_error("columnar_rows: empty columnar record should have 0 rows");
+        }
+        std::size_t count = 0;
+        for (auto&& /*unused*/ _ : rows) (void)_, ++count;
+        if (count != 0) {
+            throw std::runtime_error("columnar_rows: empty columnar record iterated a row");
+        }
+        std::cout << "   OK columnar_rows: empty columnar record has 0 rows\n";
+    }
+
+    {
+        // Cross-check against expand_columnar<P>()'s own materialized
+        // result over a batch large enough that a reintroduced O(n^2) (or
+        // any row-ordering bug) would show up as a mismatch somewhere in
+        // the middle, not just at the edges.
+        constexpr int rows_n = 250;
+        dyn::Value::Array ids, names, flags;
+        for (int i = 0; i < rows_n; ++i) {
+            ids.push_back(dyn::Value(static_cast<int64_t>(i)));
+            names.push_back(dyn::Value(std::string("row") + std::to_string(i)));
+            flags.push_back(dyn::Value(i % 2 == 0));
+        }
+        dyn::Value::Map cols;
+        cols.emplace_back("id", dyn::Value::array(std::move(ids)));
+        cols.emplace_back("name", dyn::Value::array(std::move(names)));
+        cols.emplace_back("flag", dyn::Value::array(std::move(flags)));
+
+        auto src = serialize<P>(dyn::Value::map(std::move(cols)));
+        auto srd = typename P::Deserializer(src.buf());
+
+        auto expanded = expand_columnar<P>(srd);
+        auto rows = columnar_rows(srd);
+        if (rows.size() != static_cast<std::size_t>(rows_n)) {
+            throw std::runtime_error("columnar_rows: large batch produced the wrong row count");
+        }
+
+        int i = 0;
+        for (auto&& row : rows) {
+            auto expected = expanded[static_cast<std::size_t>(i)];
+            if (row["id"].asInt64() != expected["id"].asInt64() ||
+                row["name"].asString() != expected["name"].asString() ||
+                row["flag"].asBool() != expected["flag"].asBool()) {
+                throw std::runtime_error(
+                    "columnar_rows: large batch row " + std::to_string(i) +
+                    " didn't match expand_columnar()'s value");
+            }
+            ++i;
+        }
+        if (i != rows_n) {
+            throw std::runtime_error("columnar_rows: large batch iterated the wrong number of rows");
+        }
+        std::cout << "   OK columnar_rows: large batch (" << rows_n
+                   << " rows) matches expand_columnar() row-for-row\n";
+    }
+
+    std::cout << "== columnar_rows view <" << P::Name << "> passed ==\n\n";
+}
+
 // Validation/error-path coverage - protocol-independent logic (columnar.hpp
 // doesn't branch on format), so exercised once rather than per-protocol.
 #ifdef ZERIALIZE_HAS_JSON
@@ -571,6 +692,26 @@ void test_columnar_errors() {
         auto src = serialize<JSON>( zvec(zmap<"a","b">(1,2), zmap<"a","c">(3,4)) );
         auto srd = JSON::Deserializer(src.buf());
         (void)collapse_columnar<JSON>(srd);
+    });
+
+    // columnar_rows() shares write_expanded_columnar()'s validation, so it
+    // should reject the same malformed shapes expand_columnar() does.
+    expect_throw("columnar_rows: root not an object", [](){
+        auto src = serialize<JSON>( zvec(1,2,3) );
+        auto srd = JSON::Deserializer(src.buf());
+        (void)columnar_rows(srd);
+    });
+
+    expect_throw("columnar_rows: a field is not an array", [](){
+        auto src = serialize<JSON>( zmap<"a">(42) );
+        auto srd = JSON::Deserializer(src.buf());
+        (void)columnar_rows(srd);
+    });
+
+    expect_throw("columnar_rows: mismatched column lengths", [](){
+        auto src = serialize<JSON>( zmap<"a","b">(zvec(1,2,3), zvec(1,2)) );
+        auto srd = JSON::Deserializer(src.buf());
+        (void)columnar_rows(srd);
     });
 
     std::cout << "== Columnar error paths passed ==\n\n";
@@ -1479,6 +1620,30 @@ int main() {
     #endif
     // Bson excluded from test_columnar_dsl<P>() for the same reason it's
     // excluded from test_protocol_dsl<P>() - see test_bson_specific().
+
+    // columnar_rows(): zero-copy row view, cross-checked against
+    // expand_columnar<P>()'s materialized output above.
+    #ifdef ZERIALIZE_HAS_JSON
+    test_columnar_rows_view<JSON>();
+    #endif
+    #ifdef ZERIALIZE_HAS_MSGPACK
+    test_columnar_rows_view<MsgPack>();
+    #endif
+    #ifdef ZERIALIZE_HAS_FLEXBUFFERS
+    test_columnar_rows_view<Flex>();
+    #endif
+    #ifdef ZERIALIZE_HAS_CBOR
+    test_columnar_rows_view<CBOR>();
+    #endif
+    #ifdef ZERIALIZE_HAS_ZERA
+    test_columnar_rows_view<Zera>();
+    #endif
+    #ifdef ZERIALIZE_HAS_BEVE
+    test_columnar_rows_view<Beve>();
+    #endif
+    #ifdef ZERIALIZE_HAS_ION
+    test_columnar_rows_view<Ion>();
+    #endif
 
     #ifdef ZERIALIZE_HAS_JSON
     test_columnar_errors();

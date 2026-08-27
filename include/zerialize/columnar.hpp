@@ -2,8 +2,13 @@
 
 #include <zerialize/concepts.hpp>
 #include <zerialize/translate.hpp>
+#include <cstddef>
 #include <functional>
+#include <optional>
+#include <span>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <stdexcept>
 
@@ -263,6 +268,268 @@ inline typename DstP::Deserializer collapse_columnar(const SrcV& src) {
         return typename DstP::Deserializer(
             reinterpret_cast<const std::uint8_t*>(out.data()), out.size());
     }
+}
+
+// ==== columnar_rows: zero-copy, single-pass row view over a columnar map ==
+//
+// expand_columnar<DstP>() above always *materializes*: it writes a full
+// row-major document out through a Writer and hands back a fresh
+// DstP::Deserializer parsing those bytes right back in. That's the right
+// tool when the caller actually wants that new document. But a caller that
+// only wants to visit each row's fields once - e.g. to feed them straight
+// into some other per-row consumer - doesn't need the document in between;
+// the write, immediately followed by a read of exactly what was just
+// written, is a pure round-trip with no reader benefiting from it.
+//
+// columnar_rows(src) gives the same per-row field access directly over the
+// *source* reader `src` - no Writer, no intermediate buffer, no second
+// Deserializer. It applies the same validation as
+// write_expanded_columnar()/expand_columnar() (every field an equal-length
+// array; throws the same kind of message on malformed input) and the same
+// O(n*m) column/row access pattern (each column resolved once up front,
+// then walked sequentially via elements() when the protocol provides it -
+// see write_expanded_columnar's comment above for why that matters), just
+// without ever writing the expanded form out.
+//
+// Usage:
+//   auto rows = zerialize::columnar_rows(reader);   // reader: a columnar-shaped Reader
+//   for (auto&& row : rows) {
+//       // row.isMap() == true; row.mapKeys() / row[key] / row.mapEntries()
+//       // expose that one row's fields, same as a normal row-shaped Reader.
+//   }
+//
+// `rows` is single-pass and forward-only: `row` is a live view of the
+// *current* row only, valid until the loop advances past it - the same
+// constraint elements() views already have elsewhere in this file. Reading
+// the same row's fields more than once before advancing is fine.
+namespace detail {
+
+// Per-column state needed to produce "this column's value for the current
+// row, then move on to the next row" - specialized on whether CV (the
+// concrete per-column value type) provides a sequential elements() walk.
+// A plain std::conditional_t can't be used here: the elements()-based
+// specialization's Iter alias isn't a valid type at all for a CV that has
+// no elements() (e.g. Flex/Zera), and std::conditional_t requires both
+// branches to be well-formed regardless of which is selected. Partial
+// specialization sidesteps that - only the selected specialization's body
+// is ever instantiated.
+template<class CV, bool HasElements>
+struct columnar_column_state;
+
+template<class CV>
+struct columnar_column_state<CV, true> {
+    using Iter = decltype(std::declval<const CV&>().elements().begin());
+    std::vector<Iter> iters;
+
+    // Takes col by value (moved in by the caller - see ColumnarRows's
+    // note_column) rather than const&: some protocols' value types are
+    // move-only, not copyable (e.g. JSON's JsonDeserializer), so this needs
+    // to work without ever invoking a copy constructor. Only the iterator
+    // derived from col is kept - col itself is discarded once init returns.
+    void init(CV col) { iters.push_back(col.elements().begin()); }
+    CV read_and_advance(std::size_t col_idx, std::size_t /*row*/) {
+        CV v = *iters[col_idx];
+        ++iters[col_idx];
+        return v;
+    }
+};
+
+template<class CV>
+struct columnar_column_state<CV, false> {
+    std::vector<CV> columns;
+
+    void init(CV col) { columns.push_back(std::move(col)); }
+    CV read_and_advance(std::size_t col_idx, std::size_t row) {
+        return columns[col_idx][row];
+    }
+};
+
+} // namespace detail
+
+template<class V>
+class ColumnarRows {
+public:
+    // The value type a column resolves to - whatever V's own subscript
+    // operator returns (e.g. MsgPackDeserializer for MsgPack, FlexValue for
+    // Flex). Every column of one ColumnarRows<V> shares this single
+    // concrete type (they're all fields of the same source document), so
+    // per-column state needs no type erasure, unlike write_expanded_columnar's
+    // std::function-based column_writers (which type-erase across a
+    // *destination* Writer type instead).
+    using ColumnValue = std::remove_cvref_t<
+        decltype(std::declval<const V&>()[std::declval<std::string_view>()])>;
+
+    explicit ColumnarRows(const V& src) {
+        if (!src.isMap()) {
+            throw std::runtime_error(
+                "columnar_rows: root value must be an object (columnar record), "
+                "not an array or scalar");
+        }
+
+        auto note_column = [&](std::string_view key, auto&& value) {
+            if (!value.isArray()) {
+                throw std::runtime_error(
+                    "columnar_rows: field \"" + std::string(key) + "\" is not an array - "
+                    "every field of a columnar record must be an array of per-row values");
+            }
+            const std::size_t size = value.arraySize();
+            if (keys_.empty()) {
+                n_ = size;
+            } else if (size != n_) {
+                throw std::runtime_error(
+                    "columnar_rows: column \"" + std::string(key) + "\" has " +
+                    std::to_string(size) + " value(s), but an earlier column has " +
+                    std::to_string(n_) +
+                    " - every column in a columnar record must be the same length");
+            }
+            keys_.emplace_back(key);
+            state_.init(std::move(value));
+        };
+
+        if constexpr (requires { src.mapEntries(); }) {
+            for (auto&& entry : src.mapEntries()) note_column(entry.key, entry.value);
+        } else {
+            for (std::string_view k : src.mapKeys()) note_column(k, src[k]);
+        }
+
+        // key_views_ is built only now, once keys_ is done growing - a
+        // string_view taken mid-loop would dangle the moment keys_ (a
+        // vector<string>) reallocates and moves its elements.
+        key_views_.reserve(keys_.size());
+        for (const auto& k : keys_) key_views_.push_back(k);
+
+        if (n_ > 0) advance();
+    }
+
+    std::size_t size() const { return n_; }
+
+    // ---- "current row" Reader-like surface ----
+    bool isNull()   const { return false; }
+    bool isBool()   const { return false; }
+    bool isInt()    const { return false; }
+    bool isUInt()   const { return false; }
+    bool isFloat()  const { return false; }
+    bool isString() const { return false; }
+    bool isBlob()   const { return false; }
+    bool isMap()    const { return true; }
+    bool isArray()  const { return false; }
+
+    [[noreturn]] std::int8_t      asInt8()       const { scalar_fail(); }
+    [[noreturn]] std::int16_t     asInt16()      const { scalar_fail(); }
+    [[noreturn]] std::int32_t     asInt32()      const { scalar_fail(); }
+    [[noreturn]] std::int64_t     asInt64()      const { scalar_fail(); }
+    [[noreturn]] std::uint8_t     asUInt8()      const { scalar_fail(); }
+    [[noreturn]] std::uint16_t    asUInt16()     const { scalar_fail(); }
+    [[noreturn]] std::uint32_t    asUInt32()     const { scalar_fail(); }
+    [[noreturn]] std::uint64_t    asUInt64()     const { scalar_fail(); }
+    [[noreturn]] float            asFloat()      const { scalar_fail(); }
+    [[noreturn]] double           asDouble()     const { scalar_fail(); }
+    [[noreturn]] std::string      asString()     const { scalar_fail(); }
+    [[noreturn]] std::string_view asStringView() const { scalar_fail(); }
+    [[noreturn]] bool             asBool()       const { scalar_fail(); }
+    [[noreturn]] std::span<const std::byte> asBlob() const { scalar_fail(); }
+
+    std::size_t arraySize() const { scalar_fail(); }
+    [[noreturn]] ColumnValue operator[](std::size_t) const { scalar_fail(); }
+
+    std::span<const std::string_view> mapKeys() const { return key_views_; }
+
+    bool contains(std::string_view key) const { return find_index(key).has_value(); }
+
+    const ColumnValue& operator[](std::string_view key) const {
+        auto idx = find_index(key);
+        if (!idx) {
+            throw std::runtime_error(
+                "columnar_rows: no such column \"" + std::string(key) + "\"");
+        }
+        return current_[*idx];
+    }
+
+    struct Entry { std::string_view key; const ColumnValue& value; };
+    class EntriesView {
+    public:
+        explicit EntriesView(const ColumnarRows& self) : self_(&self) {}
+        struct iterator {
+            const ColumnarRows* self;
+            std::size_t i;
+            Entry operator*() const { return Entry{self->key_views_[i], self->current_[i]}; }
+            iterator& operator++() { ++i; return *this; }
+            friend bool operator==(const iterator& a, const iterator& b) { return a.i == b.i; }
+        };
+        iterator begin() const { return iterator{self_, 0}; }
+        iterator end()   const { return iterator{self_, self_->keys_.size()}; }
+    private:
+        const ColumnarRows* self_;
+    };
+    EntriesView mapEntries() const { return EntriesView(*this); }
+
+    // ---- forward, single-pass iteration over rows ----
+    struct iterator {
+        using iterator_category = std::input_iterator_tag;
+        using value_type        = ColumnarRows;
+        using difference_type   = std::ptrdiff_t;
+        using reference         = ColumnarRows&;
+        using pointer           = ColumnarRows*;
+
+        ColumnarRows* self = nullptr;
+        std::size_t pos = 0;
+
+        reference operator*() const { return *self; }
+        iterator& operator++() {
+            ++pos;
+            if (pos < self->n_) self->advance();
+            return *this;
+        }
+        void operator++(int) { ++(*this); }
+        friend bool operator==(const iterator& a, const iterator& b) { return a.pos == b.pos; }
+    };
+    iterator begin() { return iterator{this, 0}; }
+    iterator end()   { return iterator{this, n_}; }
+
+private:
+    [[noreturn]] static void scalar_fail() {
+        throw std::runtime_error(
+            "columnar_rows: row is an object; scalar/array accessors don't apply");
+    }
+
+    std::optional<std::size_t> find_index(std::string_view key) const {
+        for (std::size_t i = 0; i < key_views_.size(); ++i) {
+            if (key_views_[i] == key) return i;
+        }
+        return std::nullopt;
+    }
+
+    void advance() {
+        // Not all protocols' column-value types are default-constructible
+        // or copy-constructible (JSON's JsonDeserializer is move-only, for
+        // instance), so current_ can't be pre-sized and then assigned into.
+        // The first call (priming row 0, from the constructor) instead
+        // grows current_ one push_back() at a time from freshly-constructed
+        // prvalues; every later call move-assigns into the now-correctly-
+        // sized vector.
+        const bool priming = current_.empty();
+        for (std::size_t c = 0; c < keys_.size(); ++c) {
+            ColumnValue v = state_.read_and_advance(c, row_);
+            if (priming) current_.push_back(std::move(v));
+            else current_[c] = std::move(v);
+        }
+        ++row_;
+    }
+
+    static constexpr bool kHasElements = requires (const ColumnValue& cv) { cv.elements(); };
+
+    std::vector<std::string> keys_;
+    std::vector<std::string_view> key_views_;
+    std::vector<ColumnValue> current_;
+    detail::columnar_column_state<ColumnValue, kHasElements> state_;
+    std::size_t n_ = 0;
+    std::size_t row_ = 0;
+};
+
+template<class SrcV>
+requires Reader<SrcV>
+inline ColumnarRows<SrcV> columnar_rows(const SrcV& src) {
+    return ColumnarRows<SrcV>(src);
 }
 
 } // namespace zerialize
