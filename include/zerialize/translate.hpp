@@ -39,9 +39,23 @@ inline void write_value(const V& v, W& w) {
     // whole document, a nested map/array, or a single scalar are all just
     // "some bytes" to copy once this is true, so this also short-circuits
     // every isNull()/isBool()/.../isArray() check and any recursion below.
+    //
+    // raw_copy_safe(), when V provides it, is a per-*value* escape hatch on
+    // top of raw_copy_compatible's per-*type* one - some protocols (BEVE's
+    // lazy typed-array-element views) can represent a value synthesized on
+    // the fly with no corresponding byte range in the source document at
+    // all, for just that one value; raw_copy_compatible alone can't express
+    // that, since it's a compile-time decision for the whole (V, W) pair.
     if constexpr (raw_copy_compatible<V, W>) {
-        w.raw(v.raw_view());
-        return;
+        if constexpr (requires { v.raw_copy_safe(); }) {
+            if (v.raw_copy_safe()) {
+                w.raw(v.raw_view());
+                return;
+            }
+        } else {
+            w.raw(v.raw_view());
+            return;
+        }
     }
 
     if (v.isNull())      { w.null(); return; }

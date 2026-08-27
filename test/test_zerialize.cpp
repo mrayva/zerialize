@@ -487,6 +487,141 @@ void test_msgpack_raw_copy_fast_path() {
 }
 #endif
 
+// --------------------- write_value() raw-copy fast path (BEVE) -----------
+// Mirrors test_msgpack_raw_copy_fast_path() above: proves write_value()'s
+// raw_copy_compatible<BeveDeserializer, BeveSerializer> fast path (beve.hpp)
+// actually fires (byte-identical translated document) for an ordinary,
+// non-typed-array document.
+#ifdef ZERIALIZE_HAS_BEVE
+void test_beve_raw_copy_fast_path() {
+    std::cout << "== BEVE raw-copy fast path ==\n";
+
+    dyn::Value::Map m;
+    m.emplace_back("neg_int", dyn::Value(static_cast<int64_t>(-12345)));
+    m.emplace_back("pos_int", dyn::Value(static_cast<int64_t>(999999)));
+    m.emplace_back("zero", dyn::Value(static_cast<int64_t>(0)));
+    m.emplace_back("float_pos", dyn::Value(3.14159));
+    m.emplace_back("float_neg", dyn::Value(-2.71828));
+    m.emplace_back("float_zero", dyn::Value(0.0));
+    m.emplace_back("bool_true", dyn::Value(true));
+    m.emplace_back("bool_false", dyn::Value(false));
+    m.emplace_back("null_val", dyn::Value());
+    m.emplace_back("str", dyn::Value(std::string("hello raw copy")));
+    std::vector<std::byte> blob_bytes{std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}};
+    m.emplace_back("blob", dyn::Value::blob(blob_bytes));
+    dyn::Value::Array arr;
+    arr.push_back(dyn::Value(static_cast<int64_t>(1)));
+    arr.push_back(dyn::Value(std::string("two")));
+    arr.push_back(dyn::Value(3.0));
+    m.emplace_back("arr", dyn::Value::array(std::move(arr)));
+    dyn::Value::Map nested;
+    nested.emplace_back("inner", dyn::Value(static_cast<int64_t>(7)));
+    m.emplace_back("nested", dyn::Value::map(std::move(nested)));
+
+    auto src = serialize<Beve>(dyn::Value::map(std::move(m)));
+    auto srd = Beve::Deserializer(src.buf());
+
+    auto translated = translate<Beve>(srd);
+
+    if (translated["neg_int"].asInt64() != -12345 ||
+        translated["pos_int"].asInt64() != 999999 ||
+        translated["zero"].asInt64() != 0 ||
+        translated["float_pos"].asDouble() != 3.14159 ||
+        translated["float_neg"].asDouble() != -2.71828 ||
+        translated["float_zero"].asDouble() != 0.0 ||
+        translated["bool_true"].asBool() != true ||
+        translated["bool_false"].asBool() != false ||
+        !translated["null_val"].isNull() ||
+        translated["str"].asString() != "hello raw copy" ||
+        translated["arr"].arraySize() != 3 ||
+        translated["arr"][0].asInt64() != 1 ||
+        translated["arr"][1].asString() != "two" ||
+        translated["arr"][2].asDouble() != 3.0 ||
+        translated["nested"]["inner"].asInt64() != 7) {
+        throw std::runtime_error("beve raw-copy fast path: decoded values didn't match");
+    }
+    auto tblob = translated["blob"].asBlob();
+    bool blob_ok = tblob.size() == blob_bytes.size();
+    for (std::size_t i = 0; blob_ok && i < tblob.size(); ++i) {
+        if (tblob[i] != blob_bytes[i]) blob_ok = false;
+    }
+    if (!blob_ok) {
+        throw std::runtime_error("beve raw-copy fast path: blob didn't round-trip");
+    }
+    std::cout << "   OK raw-copy fast path: all decoded values match\n";
+
+    // Byte-identity: proves the fast path actually fired (raw_view() ->
+    // raw() at every level, including the whole top-level document) rather
+    // than just happening to produce equivalent values through the normal
+    // decode/re-encode path.
+    auto orig_bytes = srd.raw_view();
+    auto new_bytes = translated.raw_view();
+    bool bytes_identical = orig_bytes.size() == new_bytes.size();
+    for (std::size_t i = 0; bytes_identical && i < orig_bytes.size(); ++i) {
+        if (orig_bytes[i] != new_bytes[i]) bytes_identical = false;
+    }
+    if (!bytes_identical) {
+        throw std::runtime_error(
+            "beve raw-copy fast path: translated bytes aren't byte-identical to the source - "
+            "the fast path isn't actually firing");
+    }
+    std::cout << "   OK raw-copy fast path: translated bytes are byte-identical to source "
+                 "(confirms the fast path fired, not just an equivalent decode)\n";
+
+    std::cout << "== BEVE raw-copy fast path passed ==\n\n";
+}
+
+// raw_copy_compatible<BeveDeserializer, BeveSerializer> is a per-*type*
+// decision, but a BEVE typed-array *element*, synthesized on the fly by
+// glz::lazy_beve_view out of the array's flat packed storage, has no
+// contiguous byte range of its own to raw-copy - see BeveDeserializer::
+// raw_copy_safe() and raw_copy.hpp's escape-hatch doc comment. This test
+// hand-crafts a document containing a numeric typed array at the byte level
+// (the same way the BEVE corruption tests above do - BeveSerializer itself
+// never emits a numeric typed array; only binary()'s uint8 blob path uses
+// kTypeTypedArray) and checks translate<Beve>() still produces the correct
+// per-element values, proving write_value() fell back to decode/re-encode
+// for them instead of blindly calling raw_view() on bytes that don't exist.
+void test_beve_raw_copy_synthetic_typed_array() {
+    std::cout << "== BEVE raw-copy fast path: synthetic typed-array elements ==\n";
+
+    using namespace beve_detail;
+    std::vector<uint8_t> bytes;
+    bytes.push_back(make_header(kTypeObject));                    // object, string-keyed
+    write_size(bytes, 1);                                         // 1 key
+    write_size(bytes, 5);
+    append_raw(bytes, "typed", 5);
+    bytes.push_back(make_header(kTypeTypedArray, kCatFloat, 3));  // float64 elements
+    write_size(bytes, 2);                                         // 2 elements
+    append_le<double>(bytes, 1.5);
+    append_le<double>(bytes, -2.5);
+
+    BeveDeserializer srd(bytes);
+    if (srd["typed"].arraySize() != 2 ||
+        srd["typed"][0].asDouble() != 1.5 ||
+        srd["typed"][1].asDouble() != -2.5) {
+        throw std::runtime_error("beve synthetic typed array: hand-crafted source document is wrong");
+    }
+    // Confirm the guard itself sees these as synthetic, not just that
+    // decoding happens to work.
+    if (srd["typed"][0].raw_copy_safe() || srd["typed"][1].raw_copy_safe()) {
+        throw std::runtime_error("beve synthetic typed array: raw_copy_safe() should be false for synthesized elements");
+    }
+
+    auto translated = translate<Beve>(srd);
+    if (translated["typed"].arraySize() != 2 ||
+        translated["typed"][0].asDouble() != 1.5 ||
+        translated["typed"][1].asDouble() != -2.5) {
+        throw std::runtime_error(
+            "beve raw-copy fast path: synthetic typed-array elements didn't round-trip correctly - "
+            "the fast path likely raw-copied a synthesized element with no real backing bytes");
+    }
+
+    std::cout << "   OK synthetic typed-array elements correctly fall back to decode/re-encode\n";
+    std::cout << "== BEVE raw-copy fast path: synthetic typed-array elements passed ==\n\n";
+}
+#endif
+
 // --------------------- Columnar <-> row-array (DSL-built) ----------------
 // expand_columnar()/collapse_columnar() - see columnar.hpp. Round-trips a
 // columnar record (every field an equal-length array) through expand ->
@@ -1672,6 +1807,14 @@ int main() {
     #ifdef ZERIALIZE_HAS_MSGPACK
     test_translate_dsl<MsgPack, MsgPack>();
     test_msgpack_raw_copy_fast_path();
+    #endif
+
+    // Same-protocol translate (BEVE -> BEVE): exercises write_value()'s
+    // raw_copy_compatible fast path (raw_copy.hpp/beve.hpp) end to end.
+    #ifdef ZERIALIZE_HAS_BEVE
+    test_translate_dsl<Beve, Beve>();
+    test_beve_raw_copy_fast_path();
+    test_beve_raw_copy_synthetic_typed_array();
     #endif
 
     #if defined(ZERIALIZE_HAS_MSGPACK) && defined(ZERIALIZE_HAS_JSON)

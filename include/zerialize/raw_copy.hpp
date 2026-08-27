@@ -29,6 +29,18 @@ namespace zerialize {
  * protocol - V's raw bytes are only valid as W's output if W's format is
  * the one that encoded them to begin with. Specializing it for a mismatched
  * pair silently emits garbage, not a graceful failure.
+ *
+ * Some protocols can represent a *value* that has no corresponding
+ * contiguous byte range at all - e.g. BEVE's lazy view can synthesize a
+ * string/number view out of one element of a typed array on the fly, purely
+ * in memory, with nothing in the source document that is that value's own
+ * encoded bytes. For those, `raw_copy_compatible` alone (a compile-time,
+ * per-type decision) isn't enough - write_value() also checks for an
+ * optional per-*value* escape hatch: if V provides
+ * `bool raw_copy_safe() const`, write_value() only takes the raw_view()
+ * path when it returns true, falling back to the normal decode/re-encode
+ * path otherwise. A Reader with no such method (most of them) is assumed
+ * always safe, matching today's unconditional behavior.
  */
 template<class V, class W>
 inline constexpr bool raw_copy_compatible = false;
