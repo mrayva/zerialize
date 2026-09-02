@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -394,6 +395,17 @@ public:
             std::span<const uint8_t> v{};
             size_t i = 0;
             size_t off = 0; // byte offset at current key
+            // Size of the key AT `off`, once known - set by operator*(), consumed and cleared by
+            // operator++() so it never advances using a stale value from a previous position.
+            // Avoids calling mp_skip on the exact same key span twice for the (overwhelmingly
+            // common) dereference-then-increment pattern every range-for loop over this view
+            // uses - confirmed via `perf` to be a real, measurable cost: ColumnarRows::advance()
+            // (columnar.hpp), which calls the identical pattern on ElementsView::iterator once
+            // per row, showed up at 8.24% of total sampled CPU on a real fleet trial, entirely
+            // from mp_skip. operator++() still works correctly even if called without a prior
+            // dereference (falls back to computing it directly) - this is an opportunistic reuse,
+            // not a change to this iterator's own contract.
+            mutable std::optional<size_t> cached_key_sz_;
 
             using iterator_category = std::forward_iterator_tag;
             using iterator_concept  = std::forward_iterator_tag;
@@ -408,17 +420,18 @@ public:
             reference operator*() const {
                 // key at off
                 auto key_span = v.subspan(off);
-                size_t key_sz = mp_skip(key_span);
-                MsgPackDeserializer kd(key_span.first(key_sz), true);
+                if (!cached_key_sz_) cached_key_sz_ = mp_skip(key_span);
+                MsgPackDeserializer kd(key_span.first(*cached_key_sz_), true);
                 // keys must be strings in our concept
                 return kd.asStringView();
             }
             iterator& operator++() {
-                // advance past key and value
+                // advance past key (reusing operator*()'s cached size if available) and value
                 auto key_span = v.subspan(off);
-                size_t key_sz = mp_skip(key_span);
+                size_t key_sz = cached_key_sz_ ? *cached_key_sz_ : mp_skip(key_span);
                 size_t val_sz = mp_skip(v.subspan(off + key_sz));
                 off += key_sz + val_sz;
+                cached_key_sz_.reset();
                 ++i;
                 return *this;
             }
@@ -536,6 +549,10 @@ struct MsgPackDeserializer::EntriesView {
         std::span<const uint8_t> v{};
         size_t i = 0;
         size_t off = 0;
+        // Key/value sizes AT `off`, once known - see KeysView::iterator's own cached_key_sz_
+        // comment for the full rationale (identical mechanism, here for both parts of a pair).
+        mutable std::optional<size_t> cached_key_sz_;
+        mutable std::optional<size_t> cached_val_sz_;
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -549,17 +566,19 @@ struct MsgPackDeserializer::EntriesView {
 
         reference operator*() const {
             auto key_span = v.subspan(off);
-            size_t key_sz = mp_skip(key_span);
-            MsgPackDeserializer kd(key_span.first(key_sz), true);
-            auto val_span = v.subspan(off + key_sz);
-            size_t val_sz = mp_skip(val_span);
-            return Entry{ kd.asStringView(), MsgPackDeserializer(val_span.first(val_sz), true) };
+            if (!cached_key_sz_) cached_key_sz_ = mp_skip(key_span);
+            MsgPackDeserializer kd(key_span.first(*cached_key_sz_), true);
+            auto val_span = v.subspan(off + *cached_key_sz_);
+            if (!cached_val_sz_) cached_val_sz_ = mp_skip(val_span);
+            return Entry{ kd.asStringView(), MsgPackDeserializer(val_span.first(*cached_val_sz_), true) };
         }
         iterator& operator++() {
             auto key_span = v.subspan(off);
-            size_t key_sz = mp_skip(key_span);
-            size_t val_sz = mp_skip(v.subspan(off + key_sz));
+            size_t key_sz = cached_key_sz_ ? *cached_key_sz_ : mp_skip(key_span);
+            size_t val_sz = cached_val_sz_ ? *cached_val_sz_ : mp_skip(v.subspan(off + key_sz));
             off += key_sz + val_sz;
+            cached_key_sz_.reset();
+            cached_val_sz_.reset();
             ++i;
             return *this;
         }
@@ -598,6 +617,13 @@ struct MsgPackDeserializer::ElementsView {
         std::span<const uint8_t> v{};
         size_t i = 0;
         size_t off = 0;
+        // Size of the element AT `off`, once known - see KeysView::iterator's own
+        // cached_key_sz_ comment for the full rationale. This is the iterator
+        // ColumnarRows::advance() (columnar.hpp) actually drives once per row via
+        // columnar_column_state<CV, true>::read_and_advance() (`CV v = *iters[c]; ++iters[c];`)
+        // - confirmed via `perf` to be a real, measurable cost on a live fleet trial (8.24% of
+        // total sampled CPU, entirely mp_skip, from this exact dereference-then-increment call).
+        mutable std::optional<size_t> cached_sz_;
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -610,11 +636,12 @@ struct MsgPackDeserializer::ElementsView {
             : v(vv), i(idx), off(start_off) {}
 
         reference operator*() const {
-            size_t sz = mp_skip(v.subspan(off));
-            return MsgPackDeserializer(v.subspan(off, sz), true);
+            if (!cached_sz_) cached_sz_ = mp_skip(v.subspan(off));
+            return MsgPackDeserializer(v.subspan(off, *cached_sz_), true);
         }
         iterator& operator++() {
-            off += mp_skip(v.subspan(off));
+            off += cached_sz_ ? *cached_sz_ : mp_skip(v.subspan(off));
+            cached_sz_.reset();
             ++i;
             return *this;
         }
