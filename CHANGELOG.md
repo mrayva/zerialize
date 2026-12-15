@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Updated the vendored dependency pins: glaze `v8.0.0` → `v9.1.0`,
+  jsoncons `v1.4.0` → `v1.10.0`, flatbuffers `v25.12.19` → `v26.12.11`,
+  yyjson `0.12.0` → `0.13.0`, msgpack-c `c-7.0.1` → `c-7.0.2`,
+  xtl `0.8.0` → `0.8.2`, xsimd `13.2.0` → `14.3.0`,
+  xtensor `0.27.0` → `0.27.2`, Eigen `3.4.0` → `5.0.1` (fallback download,
+  used only when no `Eigen3` package is found). No source changes were
+  needed; the test suite passes with and without BEVE.
+
 ## [1.2.0] - 2026-08-13
 
 A third protocol backend, hand-rolled from scratch against the wire format —

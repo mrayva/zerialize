@@ -61,7 +61,7 @@ if(ZERIALIZE_ENABLE_FLEXBUFFERS)
     FetchContent_Declare(
         flatbuffers
         GIT_REPOSITORY https://github.com/google/flatbuffers.git
-        GIT_TAG v25.12.19
+        GIT_TAG v26.12.11
     )
     FetchContent_GetProperties(flatbuffers)
     if(NOT flatbuffers_POPULATED)
@@ -98,7 +98,7 @@ if(ZERIALIZE_ENABLE_JSON)
     FetchContent_Declare(
         yyjson
         GIT_REPOSITORY https://github.com/ibireme/yyjson.git
-        GIT_TAG 0.12.0
+        GIT_TAG 0.13.0
     )
     FetchContent_MakeAvailable(yyjson)
     if(TARGET yyjson)
@@ -142,7 +142,7 @@ if(ZERIALIZE_ENABLE_CBOR OR ZERIALIZE_ENABLE_BSON)
       FetchContent_Declare(
           jsoncons
           GIT_REPOSITORY https://github.com/danielaparker/jsoncons.git
-          GIT_TAG v1.4.0
+          GIT_TAG v1.10.0
       )
       FetchContent_MakeAvailable(jsoncons)
     endif()
@@ -171,7 +171,7 @@ if(ZERIALIZE_ENABLE_MSGPACK)
     FetchContent_Declare(
         msgpack
         GIT_REPOSITORY https://github.com/msgpack/msgpack-c.git
-        GIT_TAG c-7.0.1
+        GIT_TAG c-7.0.2
     )
     FetchContent_GetProperties(msgpack)
     if(NOT msgpack_POPULATED)
@@ -212,7 +212,7 @@ if(ZERIALIZE_ENABLE_BEVE)
     FetchContent_Declare(
         glaze
         GIT_REPOSITORY https://github.com/stephenberry/glaze.git
-        GIT_TAG v8.0.0
+        GIT_TAG v9.1.0
     )
     FetchContent_MakeAvailable(glaze)
   endif()
@@ -230,7 +230,7 @@ if(ZERIALIZE_ENABLE_XTENSOR)
     # xtensor/xtl/xsimd are header-only, but their upstream CMake projects may
     # require newer CMake than we target. Vendor headers without add_subdirectory.
     FetchContent_Declare(xtl
-        URL https://github.com/xtensor-stack/xtl/archive/0.8.0.zip
+        URL https://github.com/xtensor-stack/xtl/archive/0.8.2.zip
     )
     FetchContent_GetProperties(xtl)
     if(NOT xtl_POPULATED)
@@ -238,7 +238,7 @@ if(ZERIALIZE_ENABLE_XTENSOR)
     endif()
 
     FetchContent_Declare(xsimd
-        URL https://github.com/xtensor-stack/xsimd/archive/13.2.0.zip
+        URL https://github.com/xtensor-stack/xsimd/archive/14.3.0.zip
     )
     FetchContent_GetProperties(xsimd)
     if(NOT xsimd_POPULATED)
@@ -246,7 +246,7 @@ if(ZERIALIZE_ENABLE_XTENSOR)
     endif()
 
     FetchContent_Declare(xtensor
-        URL https://github.com/xtensor-stack/xtensor/archive/0.27.0.zip
+        URL https://github.com/xtensor-stack/xtensor/archive/0.27.2.zip
     )
     FetchContent_GetProperties(xtensor)
     if(NOT xtensor_POPULATED)
@@ -274,9 +274,8 @@ if(ZERIALIZE_ENABLE_EIGEN)
     target_link_libraries(${PROJECT_NAME} INTERFACE Eigen3::Eigen)
   else()
     FetchContent_Declare(eigen_download
-        URL https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.zip
-        URL_HASH SHA256=eba3f3d414d2f8cba2919c78ec6daab08fc71ba2ba4ae502b7e5d4d99fc02cda
-        GIT_TAG        origin/master
+        URL https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.zip
+        URL_HASH SHA256=0dbb1f9e3aaad66f352c03227d8c983f6f0b49e0b07e71a7300f4abcc01aee12
     )
     FetchContent_GetProperties(eigen_download)
     if(NOT eigen_download_POPULATED)
