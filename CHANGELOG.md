@@ -6,6 +6,75 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+An audit of every reader against untrusted input: libFuzzer harnesses for all
+eight protocols plus review. Several readers could crash, hang or read out of
+bounds on malformed bytes; consumers that decode network input (anything
+calling `columnar_rows()`, `translate()` or the accessors on received data)
+should upgrade.
+
+### Security
+
+- **Nesting limit.** Every reader, `translate()`/`write_value()` and the CBOR
+  debug dump now stop at `ZERIALIZE_MAX_DEPTH` nesting levels (default 128,
+  new [`limits.hpp`](include/zerialize/limits.hpp)) and throw
+  `DeserializationError`. Before, ~100k levels of `[` overflowed the stack in
+  JSON, MsgPack, Flex, Zera, Ion and BEVE, and MsgPack skipping was quadratic
+  in depth.
+- **MsgPack:** `raw_view()`/raw copy of a truncated root read past the input.
+- **CBOR:** lengths near 2^64 wrapped the bounds checks; reserved
+  additional-info values, indefinite-length scalars, stray break bytes and
+  long tag chains were accepted. All container walks now share one bounded
+  cursor.
+- **BSON:** an element's declared size could run past its enclosing
+  document; documents without their `0x00` terminator were accepted.
+- **Flex:** buffers are now checked with the flatbuffers `Verifier` (depth
+  limit `ZERIALIZE_MAX_DEPTH`) before use; arbitrary offsets used to read
+  out of bounds. This costs ~60% extra on Flex decode; Flex has no cheaper
+  safe path.
+- **Zera:** the ValueRef graph is validated once on construction (bounds,
+  cycles, counts, with a reachable-node budget of `envelope_size / 16`);
+  containers that contain themselves used to recurse forever. ~15–20% extra
+  decode cost.
+- **Ion:** VarUInt shifts overflowed past 64 bits; lengths near 2^63 wrapped
+  the bounds check; list/struct elements and annotation wrappers could
+  overrun their container.
+- **BEVE:** typed string arrays are decoded by zerialize with checked
+  lengths (glaze's lazy indexing looped for minutes on a truncated array and
+  rescanned from the start for each element); array counts larger than the
+  remaining data are rejected, so `arraySize()` and `elements()` always
+  agree; iteration checks each element is inside the buffer.
+- **`write_value`** throws if a container yields a different number of
+  children than its declared count, rather than emitting a count-first
+  encoding whose header contradicts its body.
+
+### Fixed
+
+- **JSON:** `asInt64()` returned negative numbers for unsigned values above
+  `INT64_MAX`; the narrow accessors (`asInt8/16/32`, `asUInt8/16/32`)
+  truncated silently. They now throw on out-of-range values.
+
+### Performance
+
+- **MsgPack:** iterator `end()` is O(1), and `write_value` reads map counts
+  from the header (new `mapSize()`): ~25% faster `columnar_rows()` walks.
+- **CBOR:** ~10–20% faster walks from the shared cursor.
+- Map keys are passed to writers as `string_view`; CBOR and BSON writers
+  no longer copy blobs.
+
+### Added
+
+- [`fuzz/`](fuzz/): libFuzzer + ASan/UBSan targets for each protocol, a seed
+  corpus generator, a nesting-depth probe and an `inspect` tool for triaging
+  artifacts. Regression tests for every bug above are in
+  [`test/test_untrusted_input.hpp`](test/test_untrusted_input.hpp).
+
+### Known limitations
+
+- Flex looks map keys up by binary search, so a crafted map with unsorted
+  keys lists keys in `mapKeys()` that `contains()`/`operator[]` can't find;
+  BEVE (glaze's lazy reader) has a similar case. Neither reads out of
+  bounds.
+
 ### Changed
 
 - Updated the vendored dependency pins: glaze `v8.0.0` → `v9.1.0`,

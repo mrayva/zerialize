@@ -40,6 +40,7 @@
 #include <xtensor/generators/xbuilder.hpp>
 
 #include "testing_utils.hpp"
+#include "test_untrusted_input.hpp"
 
 namespace zerialize {
 
@@ -1913,6 +1914,8 @@ int main() {
         std::cout << "== Columnar cross-protocol <MsgPack> -> <JSON> passed ==\n\n";
     }
     #endif
+
+    untrusted_tests::run_all();
 
     std::cout << "\nAll tests complete ✅\n";
     return 0;
