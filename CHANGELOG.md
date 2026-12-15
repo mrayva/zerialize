@@ -42,7 +42,10 @@ should upgrade.
   lengths (glaze's lazy indexing looped for minutes on a truncated array and
   rescanned from the start for each element); array counts larger than the
   remaining data are rejected, so `arraySize()` and `elements()` always
-  agree; iteration checks each element is inside the buffer.
+  agree; iteration checks each element is inside the buffer. Truncated
+  documents are now errors: maps yield exactly their declared entry count
+  (a cut-off map used to read as a shorter map), and a string whose bytes
+  are cut off throws instead of reading as `""`.
 - **`write_value`** throws if a container yields a different number of
   children than its declared count, rather than emitting a count-first
   encoding whose header contradicts its body.

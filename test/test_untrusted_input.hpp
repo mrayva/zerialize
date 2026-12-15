@@ -339,6 +339,32 @@ inline void test_beve_untrusted() {
         (void)d.arraySize();
     });
 
+    // {"n": {"x": 1.5, "y": null}, "id": 7, "name": "héllo", "tags": ["a", "b"]}
+    // as BEVE (51 bytes). Truncated copies used to decode with no error:
+    // cut at 21 bytes it read as a 1-entry map (glaze's iterator stops at
+    // the end of the buffer), cut at 49 the last string read as "".
+    const Bytes full{0x03, 0x10, 0x04, 0x6e, 0x03, 0x08, 0x04, 0x78, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00,
+                     0x00, 0xf8, 0x3f, 0x04, 0x79, 0x00, 0x08, 0x69, 0x64, 0x09, 0x07, 0x10, 0x6e, 0x61,
+                     0x6d, 0x65, 0x02, 0x18, 0x68, 0xc3, 0xa9, 0x6c, 0x6c, 0x6f, 0x10, 0x74, 0x61, 0x67,
+                     0x73, 0x05, 0x08, 0x02, 0x04, 0x61, 0x02, 0x04, 0x62};
+    expect(translate<JSON>(Beve::Deserializer(full)).to_string(false) ==
+               R"({"n":{"x":1.5,"y":null},"id":7,"name":"héllo","tags":["a","b"]})",
+           "beve: the untruncated document reads in full");
+    for (std::size_t cut : {std::size_t(21), std::size_t(29), std::size_t(42), std::size_t(49)}) {
+        const Bytes part(full.begin(), full.begin() + cut);
+        expect_throws(("beve: document truncated to " + std::to_string(cut) + " bytes is rejected").c_str(), [&] {
+            (void)translate<JSON>(Beve::Deserializer(part));
+        });
+    }
+    expect_throws("beve: map count larger than its data is rejected", [] {
+        Beve::Deserializer d(Bytes{0x03, 0xa1, 0x0f, 0x04, 0x61, 0x00});
+        for (auto k : d.mapKeys()) (void)k;
+    });
+    expect_throws("beve: string whose bytes are cut off is rejected", [] {
+        Beve::Deserializer d(Bytes{0x02, 0x10, 'a', 'b'});
+        (void)d.asStringView();
+    });
+
     // A well-formed typed string array still reads, both ways.
     {
         Beve::Deserializer d(Bytes{0x3c, 0x08, 0x04, 'a', 0x08, 'b', 'c'});

@@ -253,6 +253,29 @@ private:
         return count;
     }
 
+    // A map's declared entry count, rejected if the remaining bytes can't
+    // hold that many entries (each needs at least a 1-byte key length and
+    // a 1-byte value). Map iteration below stops after exactly this many
+    // entries: glaze's iterator just stops at the end of the buffer, so a
+    // truncated map used to decode as a shorter map without any error.
+    std::size_t checkedMapCount() const {
+        const char* end = view_.beve_end();
+        const char* p = view_.data() + 1;                              // past the header byte
+        const std::size_t count = TypedStrings::read_cint(p, end);
+        if (count > std::size_t(end - p) / 2) throw DeserializationError("beve: map count exceeds its data");
+        return count;
+    }
+
+    // A map key must lie inside the buffer (glaze doesn't check a key's
+    // length against the data that follows it).
+    static std::string_view checkedKey(const View& child) {
+        std::string_view k = child.key();
+        const char* end = child.beve_end();
+        if (k.data() == nullptr || k.data() > end || k.size() > std::size_t(end - k.data()))
+            throw DeserializationError("beve: map key runs past the end of the data");
+        return k;
+    }
+
     bool isTypedStringArray() const {
         return synth_ == SynthKind::None && view_.is_typed_array() && elementInfo().isString;
     }
@@ -317,17 +340,18 @@ public:
         return *r;
     }
 
-    std::string asString() const {
-        if (synth_ == SynthKind::StringElem) return std::string(synth_str_);
-        auto r = view_.template get<std::string>();
-        if (!r) throw DeserializationError("beve: value is not a string");
-        return *r;
-    }
+    std::string asString() const { return std::string(asStringView()); }
+    // Decoded here rather than with glaze's get<string_view>(), which
+    // returned "" (no error) for a string whose bytes were cut off by the
+    // end of the buffer.
     std::string_view asStringView() const {
         if (synth_ == SynthKind::StringElem) return synth_str_;
-        auto r = view_.template get<std::string_view>();
-        if (!r) throw DeserializationError("beve: value is not a string");
-        return *r;
+        if (!isString()) throw DeserializationError("beve: value is not a string");
+        const char* end = view_.beve_end();
+        const char* p = view_.data() + 1;                              // past the header byte
+        const std::size_t len = TypedStrings::read_cint(p, end);
+        if (len > std::size_t(end - p)) throw DeserializationError("beve: string runs past the end of the data");
+        return std::string_view(p, len);
     }
 
     // Blobs are written (and, for round-tripping, expected) as a BEVE typed
@@ -353,9 +377,11 @@ public:
     // ---- map interface ----
     struct KeysView {
         View v;
+        std::size_t count = 0;     // checkedMapCount()
 
         struct iterator {
             Iter it{};
+            std::size_t index = 0;
 
             using iterator_category = std::forward_iterator_tag;
             using iterator_concept  = std::forward_iterator_tag;
@@ -364,28 +390,27 @@ public:
             using reference         = std::string_view;
 
             iterator() = default;
-            explicit iterator(Iter i) : it(std::move(i)) {}
+            iterator(Iter i, std::size_t idx) : it(std::move(i)), index(idx) {}
 
-            // glz's iterator keeps yielding (error) views once it runs past
-            // the data a corrupt container's declared count promised; check
-            // each one like operator[] does, or a walk never ends.
+            // Iteration runs for exactly the declared entry count; an entry
+            // the data doesn't actually contain fails checkChild().
             reference operator*() const {
                 View child = *it;
                 checkChild(child, "map entry past the end of the data");
-                return child.key();
+                return checkedKey(child);
             }
-            iterator& operator++() { ++it; return *this; }
+            iterator& operator++() { ++it; ++index; return *this; }
             iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
-            friend bool operator==(const iterator& a, const iterator& b) { return a.it == b.it; }
+            friend bool operator==(const iterator& a, const iterator& b) { return a.index == b.index; }
         };
 
-        iterator begin() const { return iterator{v.begin()}; }
-        iterator end()   const { return iterator{v.end()}; }
+        iterator begin() const { return iterator{v.begin(), 0}; }
+        iterator end()   const { return iterator{Iter{}, count}; }
     };
 
     KeysView mapKeys() const {
         if (!isMap()) throw DeserializationError("beve: value is not a map");
-        return KeysView{view_};
+        return KeysView{view_, checkedMapCount()};
     }
 
     // Like KeysView, but each dereference also hands back the value at that
@@ -517,6 +542,7 @@ struct BeveDeserializer::EntriesView {
         std::shared_ptr<const std::vector<uint8_t>> owned;
         std::shared_ptr<BeveDeserializer::Doc> doc;
         BeveDeserializer::Iter it{};
+        std::size_t index = 0;
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -525,26 +551,31 @@ struct BeveDeserializer::EntriesView {
         using reference         = Entry;
 
         iterator() = default;
-        iterator(std::shared_ptr<const std::vector<uint8_t>> o, std::shared_ptr<BeveDeserializer::Doc> d, BeveDeserializer::Iter i)
-            : owned(std::move(o)), doc(std::move(d)), it(std::move(i)) {}
+        iterator(std::shared_ptr<const std::vector<uint8_t>> o, std::shared_ptr<BeveDeserializer::Doc> d,
+                 BeveDeserializer::Iter i, std::size_t idx)
+            : owned(std::move(o)), doc(std::move(d)), it(std::move(i)), index(idx) {}
 
         reference operator*() const {
             BeveDeserializer::View child = *it;
             BeveDeserializer::checkChild(child, "map entry past the end of the data");
-            return Entry{ child.key(), BeveDeserializer(owned, doc, child, BeveDeserializer::SynthKind::None) };
+            return Entry{ BeveDeserializer::checkedKey(child),
+                          BeveDeserializer(owned, doc, child, BeveDeserializer::SynthKind::None) };
         }
-        iterator& operator++() { ++it; return *this; }
+        iterator& operator++() { ++it; ++index; return *this; }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
-        friend bool operator==(const iterator& a, const iterator& b) { return a.it == b.it; }
+        // Exactly the declared entry count; see KeysView.
+        friend bool operator==(const iterator& a, const iterator& b) { return a.index == b.index; }
     };
 
-    iterator begin() const { return iterator{owned, doc, v.begin()}; }
-    iterator end()   const { return iterator{owned, doc, v.end()}; }
+    std::size_t count = 0;     // checkedMapCount()
+
+    iterator begin() const { return iterator{owned, doc, v.begin(), 0}; }
+    iterator end()   const { return iterator{owned, doc, BeveDeserializer::Iter{}, count}; }
 };
 
 inline BeveDeserializer::EntriesView BeveDeserializer::mapEntries() const {
     if (!isMap()) throw DeserializationError("beve: value is not a map");
-    return EntriesView{owned_bytes_, doc_, view_};
+    return EntriesView{owned_bytes_, doc_, view_, checkedMapCount()};
 }
 
 struct BeveDeserializer::ElementsView {
