@@ -862,6 +862,82 @@ void test_columnar_rows_view() {
                    << " rows) matches expand_columnar() row-for-row\n";
     }
 
+    {
+        // columnar_rows(src, wanted): only "id" is read on every row; "name" and
+        // "flag" are read only when asked. Every access path must still return
+        // the current row's value - read in an irregular pattern (consecutive rows,
+        // gaps of varying length, twice in one row, by name, by index, through
+        // mapEntries() and through a whole-row translate()) and checked against
+        // expand_columnar()'s value each time.
+        constexpr int rows_n = 300;
+        dyn::Value::Array ids, names, flags;
+        for (int i = 0; i < rows_n; ++i) {
+            ids.push_back(dyn::Value(static_cast<int64_t>(i)));
+            names.push_back(dyn::Value(std::string("row") + std::to_string(i * 7)));
+            flags.push_back(dyn::Value(i % 3 == 0));
+        }
+        dyn::Value::Map cols;
+        cols.emplace_back("id", dyn::Value::array(std::move(ids)));
+        cols.emplace_back("name", dyn::Value::array(std::move(names)));
+        cols.emplace_back("flag", dyn::Value::array(std::move(flags)));
+
+        auto src = serialize<P>(dyn::Value::map(std::move(cols)));
+        auto srd = typename P::Deserializer(src.buf());
+        auto expanded = expand_columnar<P>(srd);
+
+        std::size_t asked = 0;
+        auto rows = columnar_rows(srd, [&](std::string_view k) { ++asked; return k == "id"; });
+        if (asked != 3 || rows.size() != static_cast<std::size_t>(rows_n) ||
+            rows.mapKeys().size() != 3) {
+            throw std::runtime_error("columnar_rows(wanted): wrong shape");
+        }
+
+        // Column order is the protocol's own (FlexBuffers sorts map keys).
+        std::size_t name_idx = 0;
+        while (rows.mapKeys()[name_idx] != "name") ++name_idx;
+
+        auto fail = [](int i, const char* what) {
+            throw std::runtime_error("columnar_rows(wanted): row " + std::to_string(i) +
+                                     ": " + what);
+        };
+        int i = 0;
+        for (auto&& row : rows) {
+            auto expected = expanded[static_cast<std::size_t>(i)];
+            if (row["id"].asInt64() != expected["id"].asInt64()) fail(i, "id");
+            // Rows 0-3 consecutively, then gaps of 1..12 rows, then nothing until the last.
+            const bool read_name = i < 4 || (i < 200 && (i * 5) % 13 == 0) || i == rows_n - 1;
+            if (read_name) {
+                if (row["name"].asString() != expected["name"].asString()) fail(i, "name");
+                if (row.column(name_idx).asString() != expected["name"].asString()) fail(i, "name twice");
+            }
+            if (i % 17 == 0) {
+                // Every column through mapEntries(), the way a whole-row reader sees it.
+                std::size_t n = 0;
+                for (auto&& e : row.mapEntries()) {
+                    ++n;
+                    if (e.key == "flag" && e.value.asBool() != expected["flag"].asBool())
+                        fail(i, "flag via mapEntries");
+                    if (e.key == "name" && e.value.asString() != expected["name"].asString())
+                        fail(i, "name via mapEntries");
+                }
+                if (n != 3) fail(i, "mapEntries size");
+            }
+            if (i % 41 == 5) {
+                auto standalone = translate<P>(row);
+                if (standalone["id"].asInt64() != expected["id"].asInt64() ||
+                    standalone["name"].asString() != expected["name"].asString() ||
+                    standalone["flag"].asBool() != expected["flag"].asBool()) {
+                    fail(i, "translate");
+                }
+            }
+            ++i;
+        }
+        if (i != rows_n) {
+            throw std::runtime_error("columnar_rows(wanted): iterated the wrong number of rows");
+        }
+        std::cout << "   OK columnar_rows(wanted): unread columns read back correctly on demand\n";
+    }
+
     std::cout << "== columnar_rows view <" << P::Name << "> passed ==\n\n";
 }
 

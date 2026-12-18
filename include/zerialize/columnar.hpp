@@ -302,6 +302,15 @@ inline typename DstP::Deserializer collapse_columnar(const SrcV& src) {
 // *current* row only, valid until the loop advances past it - the same
 // constraint elements() views already have elsewhere in this file. Reading
 // the same row's fields more than once before advancing is fine.
+//
+// columnar_rows(src, wanted) takes a predicate on column names. Columns it
+// rejects stay in the row (mapKeys(), mapEntries(), operator[] and so a
+// whole-row translate() all still see them, with the right values), but
+// moving to the next row doesn't read them: one is brought up to the current
+// row only when something reads it, skipping the rows in between in one go.
+// A caller that reads only a few columns of most rows (say, the ones a
+// filter uses) then pays nothing per row for the others. Without a
+// predicate every column is read on every row, as before.
 namespace detail {
 
 // Per-column state needed to produce "this column's value for the current
@@ -332,6 +341,10 @@ struct columnar_column_state<CV, true> {
         ++iters[col_idx];
         return v;
     }
+    // Move past `n` elements without producing them.
+    void skip(std::size_t col_idx, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) ++iters[col_idx];
+    }
 };
 
 template<class CV>
@@ -342,6 +355,8 @@ struct columnar_column_state<CV, false> {
     CV read_and_advance(std::size_t col_idx, std::size_t row) {
         return columns[col_idx][row];
     }
+    // Random access by row: nothing to move past.
+    void skip(std::size_t, std::size_t) {}
 };
 
 } // namespace detail
@@ -359,7 +374,15 @@ public:
     using ColumnValue = std::remove_cvref_t<
         decltype(std::declval<const V&>()[std::declval<std::string_view>()])>;
 
-    explicit ColumnarRows(const V& src) {
+    explicit ColumnarRows(const V& src)
+        : ColumnarRows(src, [](std::string_view) { return true; }) {}
+
+    // `wanted(name)` says whether column `name` is read on every row (true) or
+    // only when something reads it (false) - see this file's columnar_rows()
+    // comment above.
+    template<class Wanted>
+    requires std::is_invocable_r_v<bool, Wanted&, std::string_view>
+    ColumnarRows(const V& src, Wanted&& wanted) {
         if (!src.isMap()) {
             throw std::runtime_error(
                 "columnar_rows: root value must be an object (columnar record), "
@@ -383,6 +406,9 @@ public:
                     " - every column in a columnar record must be the same length");
             }
             keys_.emplace_back(key);
+            const bool lazy = !wanted(std::string_view(keys_.back()));
+            lazy_.push_back(lazy);
+            any_lazy_ = any_lazy_ || lazy;
             state_.init(std::move(value));
         };
 
@@ -442,7 +468,19 @@ public:
             throw std::runtime_error(
                 "columnar_rows: no such column \"" + std::string(key) + "\"");
         }
-        return current_[*idx];
+        return column(*idx);
+    }
+
+    // The current row's value in column `i` (the i-th of mapKeys()). A column
+    // the constructor's predicate rejected is brought up to the current row
+    // here, on first read.
+    const ColumnValue& column(std::size_t i) const {
+        if (lazy_[i] && at_[i] != row_ - 1) {
+            state_.skip(i, row_ - 2 - at_[i]);
+            current_[i] = state_.read_and_advance(i, row_ - 1);
+            at_[i] = row_ - 1;
+        }
+        return current_[i];
     }
 
     struct Entry { std::string_view key; const ColumnValue& value; };
@@ -452,7 +490,7 @@ public:
         struct iterator {
             const ColumnarRows* self;
             std::size_t i;
-            Entry operator*() const { return Entry{self->key_views_[i], self->current_[i]}; }
+            Entry operator*() const { return Entry{self->key_views_[i], self->column(i)}; }
             iterator& operator++() { ++i; return *this; }
             friend bool operator==(const iterator& a, const iterator& b) { return a.i == b.i; }
         };
@@ -507,11 +545,24 @@ private:
         // grows current_ one push_back() at a time from freshly-constructed
         // prvalues; every later call move-assigns into the now-correctly-
         // sized vector.
-        const bool priming = current_.empty();
-        for (std::size_t c = 0; c < keys_.size(); ++c) {
-            ColumnValue v = state_.read_and_advance(c, row_);
-            if (priming) current_.push_back(std::move(v));
-            else current_[c] = std::move(v);
+        //
+        // Priming reads every column, so current_ holds a value for each; after that
+        // a lazy column is left where it is (column() catches it up when read), and
+        // at_ records which row a lazy column's current_ entry is from. With no lazy
+        // column this is the plain read-every-column loop.
+        if (current_.empty()) {
+            for (std::size_t c = 0; c < keys_.size(); ++c) {
+                current_.push_back(state_.read_and_advance(c, row_));
+            }
+            at_.assign(keys_.size(), row_);
+        } else if (!any_lazy_) {
+            for (std::size_t c = 0; c < keys_.size(); ++c) {
+                current_[c] = state_.read_and_advance(c, row_);
+            }
+        } else {
+            for (std::size_t c = 0; c < keys_.size(); ++c) {
+                if (!lazy_[c]) current_[c] = state_.read_and_advance(c, row_);
+            }
         }
         ++row_;
     }
@@ -520,9 +571,15 @@ private:
 
     std::vector<std::string> keys_;
     std::vector<std::string_view> key_views_;
-    std::vector<ColumnValue> current_;
-    detail::columnar_column_state<ColumnValue, kHasElements> state_;
+    std::vector<unsigned char> lazy_;   // not vector<bool>: read per column per row
+    bool any_lazy_ = false;
+    // A lazy column is caught up from a const read (column()), so its value, its
+    // position and its reader state change under const.
+    mutable std::vector<ColumnValue> current_;
+    mutable std::vector<std::size_t> at_;
+    mutable detail::columnar_column_state<ColumnValue, kHasElements> state_;
     std::size_t n_ = 0;
+    // One past the current row: advance() has read rows [0, row_).
     std::size_t row_ = 0;
 };
 
@@ -530,6 +587,14 @@ template<class SrcV>
 requires Reader<SrcV>
 inline ColumnarRows<SrcV> columnar_rows(const SrcV& src) {
     return ColumnarRows<SrcV>(src);
+}
+
+// Rows where only the columns `wanted(name)` accepts are read on every row; the
+// rest are read when something reads them (see the columnar_rows() comment above).
+template<class SrcV, class Wanted>
+requires Reader<SrcV> && std::is_invocable_r_v<bool, Wanted&, std::string_view>
+inline ColumnarRows<SrcV> columnar_rows(const SrcV& src, Wanted&& wanted) {
+    return ColumnarRows<SrcV>(src, std::forward<Wanted>(wanted));
 }
 
 } // namespace zerialize
